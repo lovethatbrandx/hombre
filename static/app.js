@@ -58,6 +58,9 @@ const App = {
       else if (action === 'compare-peers') PeersTab.openCompare();
       else if (action === 'sessions-page-goto') { const p = parseInt(btn.dataset.page, 10); if (!isNaN(p)) SessionsTab.goToPage(p); }
       else if (action === 'conclusions-page-goto') { const p = parseInt(btn.dataset.page, 10); if (!isNaN(p)) ConclusionsTab.goToPage(p); }
+      else if (action === 'view-dream') DreamsTab.viewDetail(id);
+      else if (action === 'dreams-page-goto') { const p = parseInt(btn.dataset.page, 10); if (!isNaN(p)) DreamsTab.goToPage(p); }
+      else if (action === 'back-to-dreams') DreamsTab.backToList();
       else if (action === 'view-trash') ConclusionsTab.viewTrash();
       else if (action === 'restore-conclusion') ConclusionsTab.restoreItem(id);
       else if (action === 'permanent-delete-conclusion') ConclusionsTab.permanentDeleteItem(id);
@@ -214,6 +217,7 @@ const App = {
       case 'sessions': SessionsTab.render(main); break;
       case 'chat': ChatTab.render(main); break;
       case 'conclusions': ConclusionsTab.render(main); break;
+      case 'dreams': DreamsTab.render(main); break;
       case 'messages': MessagesTab.render(main); break;
       case 'settings': SettingsTab.render(main); break;
       case 'logs': LogsTab.render(main); break;
@@ -3725,3 +3729,220 @@ const SettingsTab = {
    
    
    document.addEventListener('DOMContentLoaded', () => App.init());
+// ---------------------------------------------------------------------------
+// DreamsTab — Representation History (dream runs)
+// ---------------------------------------------------------------------------
+
+const DreamsTab = {
+  state: {
+    runs: [],
+    selectedRunId: null,
+    page: 1,
+    pageSize: 25,
+    totalPages: 1,
+  },
+
+  resetState() {
+    this.state.runs = [];
+    this.state.selectedRunId = null;
+    this.state.page = 1;
+    this.state.totalPages = 1;
+  },
+
+  async render(el) {
+    this.resetState();
+    el.innerHTML = `
+      <div class="tab-header">
+        <div>
+          <h2>Dreams</h2>
+          <p>Representation history — changes each dream made to a peer's model</p>
+        </div>
+      </div>
+      <div id="dreams-results">
+        <div class="empty-state">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:32px;height:32px"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+          <h3>Select a workspace</h3>
+          <p>Dream runs will appear here once a workspace is selected</p>
+        </div>
+      </div>
+    `;
+    await this.loadRuns();
+  },
+
+  async loadRuns(page = 1) {
+    const ws = App.state.workspace;
+    const results = document.getElementById('dreams-results');
+    if (!results || !ws) return;
+
+    results.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Loading dreams...</div>';
+
+    try {
+      const data = await App.api(`workspaces/${ws.id}/dreams/list/all`, {
+        body: {},
+        method: 'POST'
+      });
+      this.state.runs = data.runs || [];
+      this.state.page = 1;
+      this.state.totalPages = 1;
+      this.renderRuns(results);
+    } catch (err) {
+      results.innerHTML = `<div class="text-sm text-muted">Failed to load dreams: ${App.escapeHtml(err.message)}</div>`;
+    }
+  },
+
+  renderRuns(container) {
+    if (this.state.runs.length === 0) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <h3>No dream runs</h3>
+          <p>Honcho hasn't run any dreams on this workspace yet</p>
+        </div>`;
+      return;
+    }
+
+    const rows = this.state.runs.map(run => `
+      <div class="card" data-action="view-dream" data-id="${App.escapeAttr(run.id)}" style="cursor:pointer">
+        <div class="card-header">
+          <div>
+            <div class="card-title">${App.escapeHtml(run.observed_id)}</div>
+            <div class="card-subtitle">observer: ${App.escapeHtml(run.observer_id)}</div>
+          </div>
+          <span class="badge ${run.status === 'completed' ? 'badge-green' : 'badge-accent'}">${App.escapeHtml(run.status)}</span>
+        </div>
+        <div class="text-sm">
+          <span class="text-muted">Type:</span> ${App.escapeHtml(run.dream_type || '—')}
+          <span class="text-muted"> | Trigger:</span> ${App.escapeHtml(run.trigger_reason || '—')}
+          <span class="text-muted"> | Started:</span> ${new Date(run.started_at).toLocaleString()}
+        </div>
+        <div class="text-sm mt-2">
+          <span class="text-muted">+${run.created_count} created</span>
+          <span class="text-muted"> −${run.removed_count} removed</span>
+          ${run.peer_card_updated ? '<span class="text-muted"> | card updated</span>' : ''}
+        </div>
+      </div>
+    `).join('');
+
+    const pagination = this.state.totalPages > 1 ? `
+      <div class="flex gap-2 mt-3" style="justify-content:center">
+        <button class="btn btn-ghost btn-sm" data-action="dreams-page-goto" data-page="${this.state.page - 1}" ${this.state.page === 1 ? 'disabled' : ''}>← Prev</button>
+        <span class="text-sm" style="padding:4px 8px">Page ${this.state.page} of ${this.state.totalPages}</span>
+        <button class="btn btn-ghost btn-sm" data-action="dreams-page-goto" data-page="${this.state.page + 1}" ${this.state.page === this.state.totalPages ? 'disabled' : ''}>Next →</button>
+      </div>
+    ` : '';
+
+    container.innerHTML = rows + pagination;
+  },
+
+  async viewDetail(runId) {
+    const ws = App.state.workspace;
+    if (!ws) return;
+
+    const main = document.getElementById('main-content');
+    main.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Loading dream detail...</div>';
+
+    try {
+      const detail = await App.api(`workspaces/${ws.id}/dreams/${runId}`, {
+        method: 'GET'
+      });
+      this.renderDetail(main, detail);
+    } catch (err) {
+      main.innerHTML = `<div class="text-sm text-muted">Failed to load dream: ${App.escapeHtml(err.message)}</div>`;
+    }
+  },
+
+  renderDetail(el, detail) {
+    const created = detail.created || [];
+    const removed = detail.removed || [];
+    const peerCard = detail.peer_card;
+
+    const createdHtml = created.length > 0 ? `
+      <div class="mt-3">
+        <h3>Created Conclusions (${created.length})</h3>
+        ${created.map(c => `
+          <div class="card mt-2">
+            <div>${App.escapeHtml(c.conclusion.content || '(unavailable)')}</div>
+            <div class="text-sm text-muted mt-2">
+              Level: ${App.escapeHtml(c.conclusion.level || '—')}
+              ${c.specialist ? ` | Specialist: ${App.escapeHtml(c.specialist)}` : ''}
+            </div>
+            ${c.sources && c.sources.length > 0 ? `
+              <div class="text-sm mt-2">
+                <strong>Sources:</strong>
+                <ul style="margin:4px 0;padding-left:20px">
+                  ${c.sources.map(s => `<li>${App.escapeHtml(s.content || '(unavailable)')}</li>`).join('')}
+                </ul>
+              </div>
+            ` : ''}
+          </div>
+        `).join('')}
+      </div>
+    ` : '';
+
+    const removedHtml = removed.length > 0 ? `
+      <div class="mt-3">
+        <h3>Removed Conclusions (${removed.length})</h3>
+        ${removed.map(r => `
+          <div class="card mt-2">
+            <div class="text-muted" style="text-decoration:line-through">${App.escapeHtml(r.content)}</div>
+            <div class="text-sm text-muted mt-2">
+              Level: ${App.escapeHtml(r.level || '—')}
+              ${r.replaced_by ? ` | Replaced by: ${App.escapeHtml(r.replaced_by)}` : ''}
+              ${r.specialist ? ` | Specialist: ${App.escapeHtml(r.specialist)}` : ''}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    ` : '';
+
+    const peerCardHtml = peerCard ? `
+      <div class="mt-3">
+        <h3>Peer Card Changes</h3>
+        <div class="card mt-2">
+          <div class="text-sm"><strong>Before:</strong></div>
+          <ul style="margin:4px 0;padding-left:20px">
+            ${(peerCard.before || []).map(b => `<li>${App.escapeHtml(b)}</li>`).join('')}
+          </ul>
+          <div class="text-sm mt-2"><strong>After:</strong></div>
+          <ul style="margin:4px 0;padding-left:20px">
+            ${peerCard.after.map(a => `<li>${App.escapeHtml(a)}</li>`).join('')}
+          </ul>
+        </div>
+      </div>
+    ` : '';
+
+    el.innerHTML = `
+      <div class="tab-header">
+        <div class="flex items-center justify-between">
+          <div>
+            <h2>Dream Run: ${App.escapeHtml(detail.id)}</h2>
+            <p>${App.escapeHtml(detail.observed_id)} ← ${App.escapeHtml(detail.observer_id)}</p>
+          </div>
+          <button class="btn btn-ghost" data-action="back-to-dreams">← Back</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="text-sm">
+          <span class="text-muted">Status:</span> ${App.escapeHtml(detail.status)}
+          <span class="text-muted"> | Type:</span> ${App.escapeHtml(detail.dream_type || '—')}
+          <span class="text-muted"> | Trigger:</span> ${App.escapeHtml(detail.trigger_reason || '—')}
+        </div>
+        <div class="text-sm mt-2">
+          <span class="text-muted">Started:</span> ${new Date(detail.started_at).toLocaleString()}
+          ${detail.finished_at ? `<span class="text-muted"> | Finished:</span> ${new Date(detail.finished_at).toLocaleString()}` : ''}
+        </div>
+      </div>
+      ${createdHtml}
+      ${removedHtml}
+      ${peerCardHtml}
+    `;
+  },
+
+  goToPage(page) {
+    if (page < 1 || page > this.state.totalPages) return;
+    this.loadRuns(page);
+  },
+
+  backToList() {
+    this.render(document.getElementById('main-content'));
+  }
+};

@@ -397,6 +397,54 @@ async def honcho_logs(container: str, tail: int = Query(default=200, ge=1, le=50
     )
 
 
+@app.post("/api/workspaces/{wid}/dreams/list/all")
+async def list_all_dreams(wid: str):
+    """Fetch ALL dream runs for a workspace by paginating through them.
+
+    Honcho uses fastapi_pagination which reads page/size from QUERY
+    parameters, not the POST body.
+    """
+    if not VALID_ID.match(wid):
+        return JSONResponse({"error": "invalid_id"}, status_code=400)
+
+    all_runs = []
+    page = 1
+    size = 100
+    max_pages = 50  # safety limit: 50 pages * 100 = 5000 runs max
+
+    for _ in range(max_pages):
+        try:
+            resp = await _client.post(
+                f"/v3/workspaces/{wid}/dreams/list",
+                json={},
+                params={"page": page, "size": size},
+            )
+            if resp.status_code >= 400:
+                log.warning("Honcho error %d on dreams list page %d", resp.status_code, page)
+                break
+            result = resp.json()
+        except Exception as e:
+            log.error("Dreams list failed page %d: %s", page, e)
+            break
+
+        if isinstance(result, list):
+            all_runs.extend(result)
+            if len(result) < size:
+                break
+        elif isinstance(result, dict):
+            items = result.get("items", result.get("runs", result.get("results", [])))
+            all_runs.extend(items)
+            total_pages = result.get("pages", 1)
+            if page >= total_pages or len(items) < size:
+                break
+        else:
+            break
+
+        page += 1
+
+    return {"runs": all_runs, "count": len(all_runs)}
+
+
 # Keep this generic router after the dedicated workspace endpoints above.
 # Its catch-all POST route would otherwise intercept the chat SSE endpoint.
 app.include_router(workspace_router)
