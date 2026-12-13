@@ -175,6 +175,7 @@ async def list_all_conclusions(wid: str):
         return JSONResponse({"error": "invalid_id"}, status_code=400)
 
     all_conclusions = []
+    total = 0
     page = 1
     size = 100
     max_pages = 50  # safety limit: 50 pages * 100 = 5000 conclusions max
@@ -201,6 +202,7 @@ async def list_all_conclusions(wid: str):
         elif isinstance(result, dict):
             items = result.get("items", result.get("conclusions", result.get("results", [])))
             all_conclusions.extend(items)
+            total = result.get("total", total)
             total_pages = result.get("pages", 1)
             if page >= total_pages or len(items) < size:
                 break
@@ -209,7 +211,7 @@ async def list_all_conclusions(wid: str):
 
         page += 1
 
-    return {"conclusions": all_conclusions, "count": len(all_conclusions)}
+    return {"conclusions": all_conclusions, "count": len(all_conclusions), "total": total}
 
 
 @app.post("/api/workspaces/{wid}/sessions/{sid}/messages/list/all")

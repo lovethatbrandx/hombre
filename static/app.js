@@ -1059,16 +1059,21 @@ const OverviewTab = {
       return;
     }
 
-    let peerCount = 0, sessionCount = 0, conclusionCount = 0;
+    // Use Honcho's `total` from raw list endpoints instead of counting
+    // paginated arrays — the /list/all routes cap at 5000 items and understate
+    // large workspaces. `total` is the true server-side count.
+    let peerCount = 0, sessionCount = 0, conclusionCount = 0, dreamCount = 0;
     try {
-      const [peersData, sessionsData] = await Promise.all([
+      const [peersData, sessionsData, conclusions, dreamsData] = await Promise.all([
         App.api(`workspaces/${ws.id}/peers/list`, { body: {} }),
-        App.api(`workspaces/${ws.id}/sessions/list/all`, { body: {} }),
+        App.api(`workspaces/${ws.id}/sessions/list`, { body: {} }),
+        App.api(`workspaces/${ws.id}/conclusions/list`, { body: {} }),
+        App.api(`workspaces/${ws.id}/dreams/list`, { body: {} }),
       ]);
-      peerCount = (peersData.items || []).length;
-      sessionCount = (sessionsData.sessions || []).length;
-      const conclusions = await App.api(`workspaces/${ws.id}/conclusions/list`, { body: {} });
-      conclusionCount = conclusions.total || 0;
+      peerCount = peersData.total || (peersData.items || []).length;
+      sessionCount = sessionsData.total || (sessionsData.items || []).length;
+      conclusionCount = conclusions.total || (conclusions.items || []).length;
+      dreamCount = dreamsData.total || (dreamsData.items || []).length;
     } catch {}
 
     el.innerHTML = `
@@ -1092,6 +1097,10 @@ const OverviewTab = {
         <div class="stat-card">
           <div class="stat-label">Conclusions</div>
           <div class="stat-value">${conclusionCount}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Dreams</div>
+          <div class="stat-value">${dreamCount}</div>
         </div>
       </div>
       <div class="card">
@@ -1821,6 +1830,7 @@ const ConclusionsTab = {
 
   resetState() {
     this.state.items = [];
+    this.state.serverTotal = 0;
     this.state.currentPeerId = null;
     App.state.conclusionPage = 1;
   },
@@ -1885,6 +1895,7 @@ const ConclusionsTab = {
         }
       });
       this.state.items = data.conclusions || [];
+      this.state.serverTotal = data.total || this.state.items.length;
       this.state.currentQuery = null;
       this.renderResults(results, this.state.items);
     } catch {
@@ -1939,6 +1950,7 @@ const ConclusionsTab = {
       // Combine: filtered semantic results first (more relevant), then additional text matches
       const allResults = [...filteredSemanticResults, ...extraMatches];
       this.state.items = allResults;
+      this.state.serverTotal = allResults.length;
       this.renderResults(results, allResults);
     } catch {
       this.state.items = [];
@@ -1966,15 +1978,18 @@ const ConclusionsTab = {
     }
 
     const query = this.state.currentQuery;
-    const total = items.length;
+    const loaded = items.length;
+    const total = this.state.serverTotal || loaded;
     const pageSize = App.state.conclusionPageSize;
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    // Paginate over loaded items; the true total may exceed the /list/all cap.
+    const totalPages = Math.max(1, Math.ceil(loaded / pageSize));
     if (App.state.conclusionPage > totalPages) App.state.conclusionPage = totalPages;
     const pageStart = (App.state.conclusionPage - 1) * pageSize;
     const pageItems = items.slice(pageStart, pageStart + pageSize);
+    const capped = total > loaded ? ` \u2014 showing first ${loaded.toLocaleString()}` : '';
 
     container.innerHTML = `
-      <div class="text-sm text-muted mb-3">${total} conclusion${total !== 1 ? 's' : ''}</div>
+      <div class="text-sm text-muted mb-3">${total.toLocaleString()} conclusion${total !== 1 ? 's' : ''}${capped}</div>
       <div class="flex flex-col gap-2" id="conclusion-list">
         ${pageItems.map((c, idx) => {
           const type = this.guessType(c.content);
