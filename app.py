@@ -175,6 +175,7 @@ async def list_all_conclusions(wid: str):
         return JSONResponse({"error": "invalid_id"}, status_code=400)
 
     all_conclusions = []
+    total = 0
     page = 1
     size = 100
     max_pages = 50  # safety limit: 50 pages * 100 = 5000 conclusions max
@@ -201,6 +202,7 @@ async def list_all_conclusions(wid: str):
         elif isinstance(result, dict):
             items = result.get("items", result.get("conclusions", result.get("results", [])))
             all_conclusions.extend(items)
+            total = result.get("total", total)
             total_pages = result.get("pages", 1)
             if page >= total_pages or len(items) < size:
                 break
@@ -209,7 +211,7 @@ async def list_all_conclusions(wid: str):
 
         page += 1
 
-    return {"conclusions": all_conclusions, "count": len(all_conclusions)}
+    return {"conclusions": all_conclusions, "count": len(all_conclusions), "total": total}
 
 
 @app.post("/api/workspaces/{wid}/sessions/{sid}/messages/list/all")
@@ -397,6 +399,54 @@ async def honcho_logs(container: str, tail: int = Query(default=200, ge=1, le=50
     )
 
 
+@app.post("/api/workspaces/{wid}/dreams/list/all")
+async def list_all_dreams(wid: str):
+    """Fetch ALL dream runs for a workspace by paginating through them.
+
+    Honcho uses fastapi_pagination which reads page/size from QUERY
+    parameters, not the POST body.
+    """
+    if not VALID_ID.match(wid):
+        return JSONResponse({"error": "invalid_id"}, status_code=400)
+
+    all_runs = []
+    page = 1
+    size = 100
+    max_pages = 50  # safety limit: 50 pages * 100 = 5000 runs max
+
+    for _ in range(max_pages):
+        try:
+            resp = await _client.post(
+                f"/v3/workspaces/{wid}/dreams/list",
+                json={},
+                params={"page": page, "size": size},
+            )
+            if resp.status_code >= 400:
+                log.warning("Honcho error %d on dreams list page %d", resp.status_code, page)
+                break
+            result = resp.json()
+        except Exception as e:
+            log.error("Dreams list failed page %d: %s", page, e)
+            break
+
+        if isinstance(result, list):
+            all_runs.extend(result)
+            if len(result) < size:
+                break
+        elif isinstance(result, dict):
+            items = result.get("items", result.get("runs", result.get("results", [])))
+            all_runs.extend(items)
+            total_pages = result.get("pages", 1)
+            if page >= total_pages or len(items) < size:
+                break
+        else:
+            break
+
+        page += 1
+
+    return {"runs": all_runs, "count": len(all_runs)}
+
+
 # Keep this generic router after the dedicated workspace endpoints above.
 # Its catch-all POST route would otherwise intercept the chat SSE endpoint.
 app.include_router(workspace_router)
@@ -454,10 +504,25 @@ async def index():
     # CRITICAL FIX: Path.read_text() is synchronous I/O that blocks the
     # event loop. Move to a thread pool.
     html = await asyncio.to_thread((static_dir / "index.html").read_text)
-    return HTMLResponse(html)
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
-app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+class RevalidatingStaticFiles(StaticFiles):
+    """Static files that the browser must revalidate on every load.
+
+    The assets are served under fixed names (/static/app.js), so without a
+    Cache-Control header browsers fall back to heuristic caching and keep an
+    old app.js for days after an upgrade. no-cache still lets them reuse the
+    cached copy; the ETag turns the revalidation into a 304.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static", RevalidatingStaticFiles(directory=str(static_dir)), name="static")
 
 
 if __name__ == "__main__":
