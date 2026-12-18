@@ -504,10 +504,25 @@ async def index():
     # CRITICAL FIX: Path.read_text() is synchronous I/O that blocks the
     # event loop. Move to a thread pool.
     html = await asyncio.to_thread((static_dir / "index.html").read_text)
-    return HTMLResponse(html)
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
-app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+class RevalidatingStaticFiles(StaticFiles):
+    """Static files that the browser must revalidate on every load.
+
+    The assets are served under fixed names (/static/app.js), so without a
+    Cache-Control header browsers fall back to heuristic caching and keep an
+    old app.js for days after an upgrade. no-cache still lets them reuse the
+    cached copy; the ETag turns the revalidation into a 304.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static", RevalidatingStaticFiles(directory=str(static_dir)), name="static")
 
 
 if __name__ == "__main__":
