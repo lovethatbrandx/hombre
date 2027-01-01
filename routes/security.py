@@ -298,13 +298,19 @@ class RoleBasedAuthMiddleware(BaseHTTPMiddleware):
     Sets request.state.user, request.state.role, request.state.permissions.
     """
 
-    # Paths that require the 'settings' permission (POST/PUT/DELETE)
-    _SETTINGS_METHODS = {"POST", "PUT", "DELETE"}
     # Patterns for destructive operations requiring 'delete' permission
     _DELETE_PATTERNS = [
         re.compile(r"^/api/workspaces/[^/]+$"),             # DELETE workspace
         re.compile(r"^/api/workspaces/[^/]+/sessions/[^/]+$"),  # DELETE session
     ]
+    _PUBLIC_PATHS = {
+        "/",
+        "/api/health",
+        "/api/auth/status",
+        "/api/auth/login",
+        "/api/auth/magic-link",
+        "/api/auth/logout",
+    }
 
     def __init__(self, app) -> None:
         super().__init__(app)
@@ -314,9 +320,9 @@ class RoleBasedAuthMiddleware(BaseHTTPMiddleware):
             status_code=401,
             headers={"WWW-Authenticate": 'Basic realm="Hombre"'},
         )
-        if not self.users:
+        if not self.users and not supabase_configured():
             log.warning(
-                "No DASHBOARD_USER/DASHBOARD_PASSWORD or DASHBOARD_USERS set — "
+                "No DASHBOARD_USER/DASHBOARD_PASSWORD, DASHBOARD_USERS, or Supabase auth configured — "
                 "authentication disabled (open access)"
             )
 
@@ -340,8 +346,8 @@ class RoleBasedAuthMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         method = request.method
 
-        # Settings endpoints
-        if path.startswith("/api/settings/") and method in self._SETTINGS_METHODS:
+        # Settings endpoints (reads expose .env API keys/DB URIs; writes mutate config)
+        if path.startswith("/api/settings/"):
             return "settings"
 
         # Delete operations
@@ -363,34 +369,38 @@ class RoleBasedAuthMiddleware(BaseHTTPMiddleware):
         return required in permissions
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        # Skip health, static, auth status, and index
-        if (
-            request.url.path.startswith("/static")
-            or request.url.path == "/api/health"
-            or request.url.path == "/api/auth/status"
-            or request.url.path == "/"
-        ):
+        # Skip health, static, public auth endpoints, and index
+        if request.url.path.startswith("/static") or request.url.path in self._PUBLIC_PATHS:
             return await call_next(request)
 
-        # No users configured → open access
-        if not self.users:
-            request.state.user = ""
-            request.state.role = ""
-            request.state.permissions = ROLE_PERMISSIONS["viewer"]
-            return await call_next(request)
+        # If already authenticated upstream by SupabaseAuthMiddleware, enforce RBAC uniformly
+        if getattr(request.state, "auth_provider", None) == "supabase":
+            username = getattr(request.state, "user", "")
+            role = getattr(request.state, "role", "viewer")
+            permissions = getattr(request.state, "permissions", ROLE_PERMISSIONS["viewer"])
+        else:
+            # No Basic Auth users configured
+            if not self.users:
+                if supabase_configured():
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+                request.state.user = ""
+                request.state.role = ""
+                request.state.permissions = ROLE_PERMISSIONS["viewer"]
+                return await call_next(request)
 
-        auth = request.headers.get("authorization", "")
-        result = self._check_basic_auth(auth)
-        if result is None:
-            return self._401
+            auth = request.headers.get("authorization", "")
+            result = self._check_basic_auth(auth)
+            if result is None:
+                return self._401
 
-        username, role = result
-        permissions = ROLE_PERMISSIONS.get(role, ROLE_PERMISSIONS["viewer"])
+            username, role = result
+            permissions = ROLE_PERMISSIONS.get(role, ROLE_PERMISSIONS["viewer"])
 
-        # Set state for downstream use
-        request.state.user = username
-        request.state.role = role
-        request.state.permissions = permissions
+            # Set state for downstream use
+            request.state.user = username
+            request.state.role = role
+            request.state.permissions = permissions
+            request.state.auth_provider = "basic"
 
         # Check role-based permission
         required = self._infer_permission(request)
@@ -463,19 +473,22 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
         "editor": ROLE_PERMISSIONS["editor"],
         "viewer": ROLE_PERMISSIONS["viewer"],
     }
+    _PUBLIC_PATHS = {
+        "/",
+        "/api/health",
+        "/api/auth/status",
+        "/api/auth/login",
+        "/api/auth/magic-link",
+        "/api/auth/logout",
+    }
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         # Skip if Supabase not configured
         if not supabase_configured():
             return await call_next(request)
 
-        # Skip health, static, auth status, and index
-        if (
-            request.url.path.startswith("/static")
-            or request.url.path == "/api/health"
-            or request.url.path == "/api/auth/status"
-            or request.url.path == "/"
-        ):
+        # Skip health, static, public auth endpoints, and index
+        if request.url.path.startswith("/static") or request.url.path in self._PUBLIC_PATHS:
             return await call_next(request)
 
         # Get Authorization header
@@ -488,7 +501,7 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
                 client = get_admin_client()
                 if not client:
                     log.warning("Supabase client not available for auth")
-                    return await call_next(request)
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
 
                 # CRITICAL FIX: supabase-py's auth.get_user() is a synchronous
                 # HTTP call that blocks the entire asyncio event loop. Wrap it
@@ -501,6 +514,7 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
                     request.state.permissions = self._ROLE_MAP.get(
                         request.state.role, ROLE_PERMISSIONS["viewer"]
                     )
+                    request.state.auth_provider = "supabase"
                     log.debug("Supabase auth: user=%s role=%s", request.state.user, request.state.role)
                     return await call_next(request)
                 else:
@@ -510,8 +524,11 @@ class SupabaseAuthMiddleware(BaseHTTPMiddleware):
                 log.warning("Supabase auth failed: %s", e)
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-        # Fall through to other auth methods (Basic Auth, etc.)
-        return await call_next(request)
+        # Allow Basic Auth fallback only when Basic Auth users are configured and Basic header is sent
+        if auth.startswith("Basic ") and _users_cache:
+            return await call_next(request)
+
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
 
     def _get_role(self, user) -> str:
         """Determine user role from Supabase user metadata."""

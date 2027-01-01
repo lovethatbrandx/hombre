@@ -24,6 +24,8 @@ from routes.security import (
     EnhancedSecurityHeadersMiddleware,
     SupabaseAuthMiddleware,
 )
+from routes.supabase import get_admin_client as get_supabase_admin_client
+from routes.supabase import get_client as get_supabase_client
 from routes.supabase import is_configured as supabase_configured
 
 logging.basicConfig(level=logging.INFO)
@@ -75,13 +77,14 @@ app = FastAPI(
     openapi_url=None,
 )
 
-# Security middleware stack — order matters.
-# Outermost first: headers → logging → rate limiting → supabase auth → role-based auth
-app.add_middleware(EnhancedSecurityHeadersMiddleware)
-app.add_middleware(RequestLoggingMiddleware)
-app.add_middleware(RateLimitMiddleware)
-app.add_middleware(SupabaseAuthMiddleware)
+# Security middleware stack — Starlette executes add_middleware() in LIFO order
+# (last added runs outermost). Effective execution order:
+# headers → logging → rate limiting → supabase auth → role-based auth
 app.add_middleware(RoleBasedAuthMiddleware)
+app.add_middleware(SupabaseAuthMiddleware)
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(RequestLoggingMiddleware)
+app.add_middleware(EnhancedSecurityHeadersMiddleware)
 
 
 @app.get("/api/health")
@@ -109,16 +112,121 @@ app.include_router(trash_router)
 
 @app.get("/api/auth/status")
 async def auth_status(request: Request):
-    """Check if Supabase auth is configured and return current user.
+    """Check if auth is configured and return the current authenticated user if any.
 
     This is a Hombre-local endpoint (not proxied to Honcho).
     Must be accessible without authentication so the frontend can
-    determine auth configuration during initialization.
+    determine auth configuration during initialization, while also
+    restoring user identity when a valid Bearer or Basic credential is sent.
     """
     from routes.security import _users_cache
     configured = supabase_configured() or bool(_users_cache)
     user = getattr(request.state, "user", None) or None
+
+    auth = request.headers.get("authorization", "")
+    if not user and supabase_configured() and auth.startswith("Bearer "):
+        token = auth[7:]
+        try:
+            client = get_supabase_admin_client()
+            if client:
+                res = await asyncio.to_thread(client.auth.get_user, token)
+                if res and res.user:
+                    metadata = getattr(res.user, "user_metadata", {}) or {}
+                    role = metadata.get("role", "viewer")
+                    user = {
+                        "id": getattr(res.user, "id", None),
+                        "email": getattr(res.user, "email", None) or "supabase_user",
+                        "role": role,
+                    }
+        except Exception as e:
+            log.debug("Auth status Bearer lookup failed: %s", e)
+    elif not user and _users_cache and auth.startswith("Basic "):
+        import base64 as _b64
+        import hmac as _hmac
+        try:
+            decoded = _b64.b64decode(auth[6:]).decode("utf-8")
+            uname, _, pwd = decoded.partition(":")
+            info = _users_cache.get(uname)
+            if info and _hmac.compare_digest(pwd, info["password"]):
+                user = {"email": uname, "role": info["role"]}
+        except Exception:
+            pass
+
     return {"configured": configured, "user": user}
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: Request):
+    """Authenticate via Supabase email/password and return an access token."""
+    if not supabase_configured():
+        return JSONResponse({"error": "supabase_not_configured"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    email = str(body.get("email") or "").strip()
+    password = str(body.get("password") or "")
+    if not email or not password:
+        return JSONResponse({"error": "email_and_password_required"}, status_code=400)
+    try:
+        client = get_supabase_client()
+        if not client:
+            return JSONResponse({"error": "supabase_not_configured"}, status_code=503)
+        res = await asyncio.to_thread(
+            client.auth.sign_in_with_password,
+            {"email": email, "password": password},
+        )
+        session = getattr(res, "session", None)
+        user = getattr(res, "user", None)
+        token = getattr(session, "access_token", None) if session else None
+        if not token:
+            return JSONResponse({"error": "invalid_credentials"}, status_code=401)
+        user_email = getattr(user, "email", None) or email
+        return {
+            "token": token,
+            "user": {"id": getattr(user, "id", None), "email": user_email},
+        }
+    except Exception as e:
+        log.warning("Supabase login failed: %s", e)
+        return JSONResponse({"error": "invalid_credentials"}, status_code=401)
+
+
+@app.post("/api/auth/magic-link")
+async def auth_magic_link(request: Request):
+    """Send a Supabase magic link email."""
+    if not supabase_configured():
+        return JSONResponse({"error": "supabase_not_configured"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    email = str(body.get("email") or "").strip()
+    if not email:
+        return JSONResponse({"error": "email_required"}, status_code=400)
+    try:
+        client = get_supabase_client()
+        if not client:
+            return JSONResponse({"error": "supabase_not_configured"}, status_code=503)
+        await asyncio.to_thread(client.auth.sign_in_with_otp, {"email": email})
+        return {"status": "ok"}
+    except Exception as e:
+        log.warning("Supabase magic link failed: %s", e)
+        return JSONResponse({"error": "magic_link_failed"}, status_code=400)
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    """Sign out only the requesting caller's Bearer token via the Supabase admin API."""
+    auth = request.headers.get("authorization", "")
+    if supabase_configured() and auth.startswith("Bearer "):
+        token = auth[7:]
+        try:
+            admin_client = get_supabase_admin_client()
+            if admin_client and hasattr(admin_client.auth, "admin"):
+                await asyncio.to_thread(admin_client.auth.admin.sign_out, token, scope="local")
+        except Exception as e:
+            log.warning("Supabase logout error: %s", e)
+    return {"status": "ok"}
 
 
 @app.post("/api/workspaces/{wid}/peers/{pid}/chat")
