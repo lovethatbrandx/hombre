@@ -13,20 +13,29 @@ from typing import Optional, Any
 
 log = logging.getLogger("hombre")
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")  # anon/public key
-SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")  # service role key
-
 _client = None
 _admin_client = None
+
+
+def _supabase_url() -> str:
+    return os.environ.get("SUPABASE_URL", "").strip()
+
+
+def _supabase_key() -> str:
+    return os.environ.get("SUPABASE_KEY", "").strip()
+
+
+def _supabase_service_key() -> str:
+    return os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
 
 
 def get_client():
     """Get the Supabase client (anon key)."""
     global _client
-    if _client is None and SUPABASE_URL and SUPABASE_KEY:
+    url, key = _supabase_url(), _supabase_key()
+    if _client is None and url and key:
         from supabase import create_client
-        _client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        _client = create_client(url, key)
         log.info("Supabase anon client initialized")
     return _client
 
@@ -34,21 +43,22 @@ def get_client():
 def get_admin_client():
     """Get the Supabase admin client (service key)."""
     global _admin_client
-    if _admin_client is None and SUPABASE_URL and SUPABASE_SERVICE_KEY:
+    url, service_key = _supabase_url(), _supabase_service_key()
+    if _admin_client is None and url and service_key:
         from supabase import create_client
-        _admin_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+        _admin_client = create_client(url, service_key)
         log.info("Supabase admin client initialized")
     return _admin_client
 
 
 def is_configured():
     """Check if Supabase is configured."""
-    return bool(SUPABASE_URL and SUPABASE_KEY)
+    return bool(_supabase_url() and _supabase_key())
 
 
 def is_admin_configured():
     """Check if Supabase admin (service key) is configured."""
-    return bool(SUPABASE_URL and SUPABASE_SERVICE_KEY)
+    return bool(_supabase_url() and _supabase_service_key())
 
 
 def reset_clients():

@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, field_validator
 
-from routes.supabase import get_admin_client, is_admin_configured
+from routes.supabase import get_admin_client, is_admin_configured, reset_clients
 from routes.security import _users_cache, ROLE_PERMISSIONS
 
 log = logging.getLogger("hombre")
@@ -122,11 +122,10 @@ def _write_audit_file(action: str, user: str, detail: str, now: str) -> None:
 
 async def _audit_supabase(action: str, user: str, detail: str, timestamp: str) -> None:
     """Insert an audit log entry into Supabase."""
-    client = get_admin_client()
-    if not client:
-        return
-
     try:
+        client = get_admin_client()
+        if not client:
+            return
         details = {"raw": detail} if detail else {}
         # CRITICAL FIX: supabase-py's .execute() is a synchronous HTTP call.
         # Wrap in a thread to avoid blocking the event loop.
@@ -357,6 +356,7 @@ async def write_supabase_settings(req: SupabaseWriteRequest, request: Request):
             os.environ[key] = value
         elif key in os.environ:
             del os.environ[key]
+    reset_clients()
 
     await _audit("settings.supabase.write", user=user, detail=f"keys={list(data.keys())}")
     return {"status": "ok"}
@@ -503,14 +503,21 @@ class DashboardUsersRequest(BaseModel):
     users: list[DashboardUser]
 
 
-def _write_dashboard_users_to_env(users: list[DashboardUser]) -> None:
-    """Write the DASHBOARD_USERS env var to the Honcho .env file."""
+def _write_dashboard_users_to_env(
+    users: list[DashboardUser],
+    cached_users: dict[str, dict[str, str]] | None = None,
+) -> list[tuple[str, str, str]]:
+    """Write the DASHBOARD_USERS env var to the Honcho .env file and return resolved (user, pass, role) tuples."""
     env_path = Path(HONCHO_ENV_PATH)
     if not env_path.exists():
         raise HTTPException(status_code=404, detail="env_file_not_found")
 
-    # Read existing passwords from current env to preserve when None provided
-    existing_passwords = {}
+    # Read existing passwords from current env, falling back to in-memory cache so
+    # single-user env deployments and cache state never diverge when password is None.
+    existing_passwords: dict[str, str] = {}
+    if cached_users:
+        for uname, info in cached_users.items():
+            existing_passwords[uname] = info.get("password", "")
     content = env_path.read_text()
     match = re.search(r"^DASHBOARD_USERS=(.*)$", content, re.MULTILINE)
     if match:
@@ -519,10 +526,15 @@ def _write_dashboard_users_to_env(users: list[DashboardUser]) -> None:
             if len(parts) == 3:
                 existing_passwords[parts[0]] = parts[1]
 
-    entries = ",".join([
-        f"{u.username}:{u.password if u.password is not None else existing_passwords.get(u.username, '')}:{u.role}"
+    resolved = [
+        (
+            u.username,
+            u.password if u.password is not None else existing_passwords.get(u.username, ""),
+            u.role,
+        )
         for u in users
-    ])
+    ]
+    entries = ",".join([f"{uname}:{pwd}:{role}" for uname, pwd, role in resolved])
     new_line = f"DASHBOARD_USERS={entries}"
 
     pattern = r"^DASHBOARD_USERS=.*$"
@@ -534,6 +546,7 @@ def _write_dashboard_users_to_env(users: list[DashboardUser]) -> None:
     backup_path = env_path.parent / (env_path.name + ".bak")
     shutil.copy2(env_path, backup_path)
     env_path.write_text(content)
+    return resolved
 
 
 @router.get("/users")
@@ -576,15 +589,14 @@ async def update_users(req: DashboardUsersRequest, request: Request):
 
     # CRITICAL FIX: _write_dashboard_users_to_env() calls shutil.copy2(),
     # Path.read_text(), and Path.write_text() — synchronous I/O.
-    await asyncio.to_thread(_write_dashboard_users_to_env, req.users)
+    previous_users = dict(_users_cache)
+    resolved = await asyncio.to_thread(_write_dashboard_users_to_env, req.users, previous_users)
 
     # Update the in-memory cache (same dict object the middleware references)
-    # Preserve existing passwords when not provided (None)
+    # using the exact same resolved passwords written to disk.
     _users_cache.clear()
-    for u in req.users:
-        existing = _users_cache.get(u.username, {})
-        password = u.password if u.password is not None else existing.get("password", "")
-        _users_cache[u.username] = {"password": password, "role": u.role}
+    for uname, password, role in resolved:
+        _users_cache[uname] = {"password": password, "role": role}
 
     await _audit("settings.users.write", user=user, detail=f"users={[u.username for u in req.users]}")
     return {"status": "ok", "count": len(req.users)}

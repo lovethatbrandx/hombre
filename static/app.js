@@ -127,9 +127,18 @@ const App = {
     // Health status is now displayed by the sidebar sync indicator
   },
 
+  authFetch(url, opts = {}) {
+    const headers = { ...(opts.headers || {}) };
+    const token = localStorage.getItem('hombre_auth_token');
+    if (token && !headers['Authorization']) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return fetch(url, { ...opts, headers });
+  },
+
   async checkSupabaseAuth() {
     try {
-      const r = await fetch('/api/auth/status');
+      const r = await this.authFetch('/api/auth/status');
       if (!r.ok) {
         this.state.supabaseConfigured = false;
         this.state.user = null;
@@ -147,7 +156,7 @@ const App = {
 
   async loadWorkspaces() {
     try {
-      const r = await fetch('/api/workspaces/list', {
+      const r = await this.authFetch('/api/workspaces/list', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}'
@@ -299,6 +308,8 @@ const App = {
       this.state.user = data.user || { email };
       this.updateAuthUI();
       Modal.close();
+      await this.loadWorkspaces();
+      await this.loadPeersAndSessions();
       this.toast('Signed in successfully', 'success');
     } catch (e) {
       this.toast(`Login failed: ${e.message}`, 'error');
@@ -334,13 +345,20 @@ const App = {
     const container = document.getElementById('auth-section');
     if (!container) return;
 
-    if (!this.state.supabaseConfigured || !this.state.user) {
+    if (!this.state.supabaseConfigured) {
       container.innerHTML = '';
       container.classList.add('hidden');
       return;
     }
 
     container.classList.remove('hidden');
+
+    if (!this.state.user) {
+      container.innerHTML = `
+        <button class="btn btn-primary btn-sm w-full" data-action="show-login">Sign In</button>
+      `;
+      return;
+    }
 
     const email = this.state.user.email || 'user';
     const initials = email.charAt(0).toUpperCase();
@@ -854,7 +872,7 @@ const ExportImport = {
     }
 
     try {
-      const response = await fetch(`/api/export/workspace/${encodeURIComponent(wsId)}`, {
+      const response = await App.authFetch(`/api/export/workspace/${encodeURIComponent(wsId)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
@@ -892,7 +910,7 @@ const ExportImport = {
     formData.append('file', file);
 
     try {
-      const response = await fetch('/api/export/import/workspace', {
+      const response = await App.authFetch('/api/export/import/workspace', {
         method: 'POST',
         body: formData,
       });
@@ -912,7 +930,7 @@ const ExportImport = {
 
   async confirmImport(workspaceId, data, strategy, idMapping) {
     try {
-      const response = await fetch('/api/export/import/confirm', {
+      const response = await App.authFetch('/api/export/import/confirm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1723,7 +1741,7 @@ const ChatTab = {
       const body = { query, stream: true, reasoning_level: reasoning };
       if (sessionId) body.session_id = sessionId;
 
-      const response = await fetch(`/api/workspaces/${ws.id}/peers/${peerId}/chat`, {
+      const response = await App.authFetch(`/api/workspaces/${ws.id}/peers/${peerId}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -2436,9 +2454,9 @@ const SettingsTab = {
 
     // Load users and settings in parallel
     const [settingsResult, usersResult, supabaseResult] = await Promise.allSettled([
-      fetch('/api/settings/read'),
-      fetch('/api/settings/users'),
-      fetch('/api/settings/supabase'),
+      App.authFetch('/api/settings/read'),
+      App.authFetch('/api/settings/users'),
+      App.authFetch('/api/settings/supabase'),
     ]);
 
     // Handle settings load
@@ -2861,7 +2879,7 @@ const SettingsTab = {
       });
 
     try {
-      const res = await fetch('/api/settings/users', {
+      const res = await App.authFetch('/api/settings/users', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ users: payload }),
@@ -2869,7 +2887,7 @@ const SettingsTab = {
       if (!res.ok) throw new Error(`Save failed (${res.status})`);
 
       // Refresh users from server
-      const freshRes = await fetch('/api/settings/users');
+      const freshRes = await App.authFetch('/api/settings/users');
       if (freshRes.ok) {
         const freshData = await freshRes.json();
         this.users = (freshData.users || []).map(u => ({
@@ -2894,7 +2912,7 @@ const SettingsTab = {
     const serviceKey = document.getElementById('supabase-service-key')?.value.trim() || '';
 
     try {
-      const res = await fetch('/api/settings/supabase', {
+      const res = await App.authFetch('/api/settings/supabase', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -3377,7 +3395,7 @@ const SettingsTab = {
     applyBtn.textContent = 'Saving...';
 
     try {
-      const writeRes = await fetch('/api/settings/write', {
+      const writeRes = await App.authFetch('/api/settings/write', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ settings: this.dirty }),
@@ -3385,7 +3403,7 @@ const SettingsTab = {
       if (!writeRes.ok) throw new Error('Write failed');
 
       applyBtn.textContent = 'Restarting...';
-      const restartRes = await fetch('/api/settings/restart', { method: 'POST' });
+      const restartRes = await App.authFetch('/api/settings/restart', { method: 'POST' });
       if (!restartRes.ok) throw new Error('Restart failed');
 
       this.original = { ...this.original, ...this.dirty };
@@ -3423,7 +3441,7 @@ const SettingsTab = {
 
   async backup(el) {
     try {
-      const res = await fetch('/api/settings/backup', { method: 'POST' });
+      const res = await App.authFetch('/api/settings/backup', { method: 'POST' });
       if (!res.ok) throw new Error('Backup failed');
       const btn = el.querySelector('[data-action="settings-backup"]');
       btn.textContent = 'Backed up';
@@ -3435,7 +3453,7 @@ const SettingsTab = {
 
   async restore(el) {
     try {
-      const res = await fetch('/api/settings/backups');
+      const res = await App.authFetch('/api/settings/backups');
       if (!res.ok) throw new Error('Failed to list backups');
       const data = await res.json();
       const backups = data.backups || [];
@@ -3482,13 +3500,13 @@ const SettingsTab = {
         document.getElementById('modal-root').appendChild(progressDiv);
 
         try {
-          await fetch('/api/settings/restore', {
+          await App.authFetch('/api/settings/restore', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ filename }),
           });
           progressDiv.innerHTML = '<div class="loading-overlay"><div class="spinner"></div> Restarting...</div>';
-          await fetch('/api/settings/restart', { method: 'POST' });
+          await App.authFetch('/api/settings/restart', { method: 'POST' });
           setTimeout(() => this.render(el), 3000);
         } catch {
           progressDiv.remove();
